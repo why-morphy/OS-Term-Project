@@ -49,7 +49,8 @@ the directory it was started from. Neither is in the repository.
 | Path | What it is |
 | --- | --- |
 | `src/client.c`, `src/client_net.h` | the client |
-| `src/server.c` | the server and the scheduler (not in the repository yet) |
+| `src/server.c` | connections, the four client requests, dispatch to workers |
+| `src/scheduler.c`, `src/scheduler.h` | the scheduling policy: priority with aging |
 | `src/durability.c`, `src/durability.h` | job table, journal, recovery, output files |
 | `src/journal.h` | the given header, unchanged |
 | `src/worker.c`, `src/jobs.c`, `src/jobs.h` | the worker: fork, exec, timeout, reaping |
@@ -62,7 +63,7 @@ Run them from the repository root on Ubuntu, after `make`.
 
 | Command | What it does |
 | --- | --- |
-| `make test` or `bash tests/selfcheck.sh` | Runs rows 1-12 of Details 1 §5.4 and row 13 of Details 2. It starts and stops its own server and worker on port 5000 and deletes `jobs.log` and `out/` first. |
+| `make test` or `bash tests/selfcheck.sh` | Runs rows 1-12 of Details 1 §5.4 and row 13 of Details 2. It starts and stops its own server and worker on port 5000. The server runs in a temporary directory, so `jobs.log` and `out/` of the repository are not touched. |
 | `bash tests/load8.sh [host] [port]` | Eight clients at once against a running server: eight different ids within 2 s, all `DONE 0` within 25 s. |
 | `bash tests/hygiene.sh <server pid> <worker pid>` | Counts `/proc/<pid>/fd` of both before and after 100 `echo hi` jobs and checks for zombies. |
 
