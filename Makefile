@@ -4,11 +4,11 @@
 # make test   - runs the 13 rows (tests/selfcheck.sh)
 
 # all .c files of the server go here
-SERVER_SRC = src/server.c src/durability.c scheduler.c
+SERVER_SRC = src/server.c src/durability.c src/scheduler.c
 
 all: server worker client
 
-server: $(SERVER_SRC) src/durability.h src/journal.h src/protocol.h scheduler.h
+server: $(SERVER_SRC) src/durability.h src/journal.h src/protocol.h src/scheduler.h
 	gcc -Wall -pthread -o server $(SERVER_SRC)
 
 worker: src/worker.c src/jobs.c src/jobs.h src/protocol.h
