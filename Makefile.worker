@@ -1,6 +1,0 @@
-worker: src/worker.c src/jobs.c src/jobs.h src/protocol.h
-	gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o worker src/worker.c src/jobs.c
-
-.PHONY: clean-worker
-clean-worker:
-	rm -f worker
