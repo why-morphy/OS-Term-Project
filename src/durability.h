@@ -62,11 +62,8 @@ typedef struct {
  * Read jobs.log and rebuild the job table.
  * Any job left RUNNING by a crash is journalled back to QUEUED.
  *
- * SERVER OWNER MUST DO:
- * Call this once during server startup, before accepting client requests
- * or dispatching jobs. Then enqueue all recovered QUEUED jobs into the
- * scheduler queue. Queue restoration is intentionally not done here
- * because the scheduler queue belongs to the scheduler owner.
+ * server.c calls this once, before listen(). The scheduler reads the QUEUED
+ * records of this table, so recovered jobs need no separate queue.
  */
 int durability_init(DurabilityStore *store);
 
@@ -77,12 +74,7 @@ void durability_close(DurabilityStore *store);
  * Add a new job.
  * The SUBMIT line is synced to jobs.log BEFORE this function returns the ID.
  *
- * SERVER OWNER MUST DO:
- * After this function succeeds, send id_out to the client. Do not send the
- * ID before this function succeeds.
- *
- * SCHEDULER OWNER MUST DO:
- * Add the newly accepted job to the real scheduler queue after this call.
+ * server.c sends id_out to the client only after this function succeeds.
  */
 int durability_submit(DurabilityStore *store, int timeout, int priority,
                       const char *command, char *id_out, size_t id_out_size);
@@ -98,9 +90,7 @@ int durability_set_state(DurabilityStore *store, const char *id,
 /*
  * Cancel a QUEUED job in the persistent table.
  *
- * NOT DONE HERE: removing the same job from the scheduler's actual queue.
- * The server must ask the scheduler owner for a queue_remove(id) operation,
- * call that operation first, and only then call this function.
+ * The scheduler only picks QUEUED records, so nothing else has to be removed.
  */
 int durability_cancel_queued(DurabilityStore *store, const char *id);
 
