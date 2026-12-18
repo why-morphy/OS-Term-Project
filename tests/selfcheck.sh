@@ -2,11 +2,14 @@
 # Self-check script, Team 10.
 # Runs rows 1-12 from Details 1 (5.4) and row 13 from Details 2.
 # Run it from the repository root on Ubuntu:  bash tests/selfcheck.sh
-# It deletes jobs.log and out/ so the job table starts empty.
+# The server is started in a temporary directory, so its jobs.log and out/
+# are created there and the ones in the repository are not deleted.
 
 PORT=5000
-C="./client 127.0.0.1 $PORT"
-LOGS=tests/logs
+ROOT=$(pwd)
+C="$ROOT/client 127.0.0.1 $PORT"
+LOGS=$ROOT/tests/logs
+WORK=$(mktemp -d)
 
 passed=0
 failed=0
@@ -45,9 +48,13 @@ status() {
     $C status $1 | head -n 1
 }
 
+# the server writes jobs.log and out/ into the directory it starts from,
+# so we start it from the temporary directory
 start_server() {
-    ./server $PORT > $LOGS/server.log 2>&1 &
+    cd $WORK
+    $ROOT/server $PORT > $LOGS/server.log 2>&1 &
     SERVER_PID=$!
+    cd $ROOT
     sleep 1
 }
 
@@ -61,12 +68,11 @@ start_worker() {
 cleanup() {
     kill $WORKER_PID 2>/dev/null
     kill $SERVER_PID 2>/dev/null
+    rm -rf $WORK
 }
 trap cleanup EXIT
 
 mkdir -p $LOGS
-rm -f jobs.log
-rm -rf out
 
 # ---------- Row 1: build and start ----------
 start_row 1 "make, start server and worker"
@@ -98,18 +104,26 @@ id=$($C submit "echo hello" 10)
 expect "submit exit code" 0 $?
 echo "  id is $id"
 sleep 2
-expect "status" "$id DONE 0" "$(status $id)"
-expect "fetch" "hello" "$($C fetch $id)"
+out=$($C status $id)
+expect "status exit code" 0 $?
+expect "status" "$id DONE 0" "$(echo "$out" | head -n 1)"
+out=$($C fetch $id)
+expect "fetch exit code" 0 $?
+expect "fetch" "hello" "$out"
 end_row 2
 
 # ---------- Row 3: exit codes ----------
 start_row 3 "exit 3 and ls /nonexistent"
 id1=$($C submit "exit 3" 10)
+expect "first submit exit code" 0 $?
 id2=$($C submit "ls /nonexistent" 10)
+expect "second submit exit code" 0 $?
 sleep 2
 expect "status of exit 3" "$id1 DONE 3" "$(status $id1)"
 expect "status of ls" "$id2 DONE 2" "$(status $id2)"
-if $C fetch $id2 | grep -q "No such file"; then
+out=$($C fetch $id2)
+expect "fetch exit code" 0 $?
+if echo "$out" | grep -q "No such file"; then
     echo "  ok: output contains No such file"
 else
     echo "  WRONG: output does not contain No such file"
@@ -120,6 +134,7 @@ end_row 3
 # ---------- Row 4: timeout ----------
 start_row 4 "sleep 100 with timeout 2"
 id=$($C submit "sleep 100" 2)
+expect "submit exit code" 0 $?
 sleep 4
 expect "status" "$id KILLED TIMEOUT" "$(status $id)"
 expect "running sleep 100" 0 "$(pgrep -xfc "sleep 100")"
@@ -130,7 +145,9 @@ start_row 5 "cancel a running job"
 id=$($C submit "sleep 30" 60)
 sleep 1
 expect "status before" "$id RUNNING" "$(status $id)"
-expect "cancel" "$id CANCELLED" "$($C cancel $id | head -n 1)"
+out=$($C cancel $id)
+expect "cancel exit code" 0 $?
+expect "cancel" "$id CANCELLED" "$(echo "$out" | head -n 1)"
 expect "status after" "$id CANCELLED" "$(status $id)"
 expect "running sleep 30" 0 "$(pgrep -xfc "sleep 30")"
 # a finished job cannot be cancelled again, exit code must be 1
@@ -170,12 +187,20 @@ expect "load8.sh exit code" 0 $?
 end_row 7
 
 # ---------- Row 8: silent client ----------
-start_row 8 "silent nc client must not block a submit"
-sleep 10 | nc 127.0.0.1 $PORT &
-NC_PID=$!
+start_row 8 "silent client must not block a submit"
+# Open a connection and send nothing. /dev/tcp is built into bash, so the
+# test does not depend on nc being installed. File descriptor 3 is the socket.
+{ exec 3<>/dev/tcp/127.0.0.1/$PORT; } 2>/dev/null
+if [ $? -eq 0 ]; then
+    echo "  ok: silent connection is open"
+else
+    echo "  WRONG: could not open the silent connection"
+    row_failed=1
+fi
 sleep 1
 start=$(date +%s)
 id=$($C submit "echo x" 10)
+expect "submit exit code" 0 $?
 end=$(date +%s)
 echo "  id is $id, it took $((end - start)) seconds"
 if [ -n "$id" ] && [ $((end - start)) -le 2 ]; then
@@ -184,7 +209,8 @@ else
     echo "  WRONG: no id within 2 s"
     row_failed=1
 fi
-kill $NC_PID 2>/dev/null
+# close the silent connection
+exec 3<&- 2>/dev/null
 end_row 8
 
 # ---------- Row 9: unknown id ----------
@@ -242,7 +268,7 @@ end_row 12
 start_row 13 "server killed with kill -9, no job is lost"
 kill -TERM $SERVER_PID
 sleep 1
-rm -f jobs.log
+rm -f $WORK/jobs.log
 start_server
 start_worker
 A=$($C submit "echo a" 10)
@@ -259,9 +285,14 @@ sleep 12
 expect "A status" "$A DONE 0" "$(status $A)"
 expect "B status" "$B DONE 0" "$(status $B)"
 expect "C status" "$Cid DONE 0" "$(status $Cid)"
-expect "A fetch" "a" "$($C fetch $A)"
-expect "C fetch" "c" "$($C fetch $Cid)"
+out=$($C fetch $A)
+expect "A fetch exit code" 0 $?
+expect "A fetch" "a" "$out"
+out=$($C fetch $Cid)
+expect "C fetch exit code" 0 $?
+expect "C fetch" "c" "$out"
 D=$($C submit "echo d" 10)
+expect "D submit exit code" 0 $?
 echo "  A=$A B=$B C=$Cid D=$D"
 if [ -n "$D" ] && [ "$D" != "$A" ] && [ "$D" != "$B" ] && [ "$D" != "$Cid" ]; then
     echo "  ok: D is a new id"
