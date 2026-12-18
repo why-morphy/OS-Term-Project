@@ -210,7 +210,7 @@ else
     row_failed=1
 fi
 # close the silent connection
-exec 3<&- 2>/dev/null
+exec 3<&-
 end_row 8
 
 # ---------- Row 9: unknown id ----------
