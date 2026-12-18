@@ -6,45 +6,60 @@ Team leader — Viktoriya Mavlani
 
 The project runs shell commands on workers connected to a server over TCP. Users can submit jobs, check their status, cancel them and retrieve their output.
 
-## Component ownership
+## Team responsibilities
 
-| Component | Owner | Responsibilities |
+| Area | Owner | Work |
 | --- | --- | --- |
-| Protocol and client | Viktoriya Mavlani | Message formats, TCP communication, client commands and error handling |
-| Scheduler and policy | Omonullayeva Hilolaxon | Job queue, scheduling policy, dispatch and scheduling trace |
-| Worker and limits | Askar Maksutov | Process execution, output capture, timeouts, exit status and child cleanup |
-| Durability and recovery | Dadoyeva Sarvinoz | Job states, cancellation, worker disconnection, journal and restart recovery |
-| Operations and report | Mamatqulov Sarvar | Makefile, repository history, report, automated checks and load testing |
+| Protocol and client | Viktoriya Mavlani | TCP protocol, client commands and error handling |
+| Server | Najmiddinov Nurmuhammad | TCP connections, request handling and worker dispatch |
+| Scheduler and policy | Omonullayeva Hilolaxon | Priority, aging and tie breaking |
+| Worker and limits | Askar Maksutov | Process execution, output capture, timeouts and cleanup |
+| Durability and recovery | Dadoyeva Sarvinoz | Job table, output files, journal and restart recovery |
+| Operations | Mamatqulov Sarvar | Makefile, build checks and repository maintenance |
+| Testing and load | Mamatqulov Sarvar | Automated tests, eight clients, descriptor and zombie checks |
+| Report | Viktoriya Mavlani and Mamatqulov Sarvar | Project report, diagram and interpretation of test results |
 
-## Team coordination
-
-Viktoriya Mavlani coordinates the team and merges branches. Mamatqulov Sarvar and Viktoriya Mavlani prepare the report together. As a five-member team, we include testing and load checks under Operations and report.#OS Term Project
-
+Viktoriya Mavlani coordinates the team and merges branches. Mamatqulov Sarvar handles operations. Viktoriya Mavlani and Mamatqulov Sarvar write the report together.
 
 ## Build
 
-Ubuntu 22.04 or 24.04 with `build-essential`, nothing else.
+On Ubuntu 22.04 or 24.04 with `build-essential`, run these commands from the repository root.
 
 ```sh
-make          # builds ./server ./worker ./client in the repository root
-make clean    # removes them
+make clean
+make
 ```
 
-## Run
+## Run on two machines
 
-```sh
-./server 5000                      # prints: server: listening on port 5000
-./worker <server-host> 5000 [K]    # prints: worker: connected to <host>:5000, K=<K>
-./client <server-host> 5000 submit "echo hello" 10 [priority]
-./client <server-host> 5000 status T10-1
-./client <server-host> 5000 cancel T10-1
-./client <server-host> 5000 fetch  T10-1
-```
+Use a trusted private network. The worker runs submitted shell commands, so keep the server port off the public internet.
 
-The server keeps its journal in `jobs.log` and job output in `out/`, both in
-the directory it was started from. Neither is in the repository.
+1. On machine A, start the server in its own terminal.
+
+   ```sh
+   ./server 5000
+   ```
+
+2. On machine B, replace the example address with machine A's reachable IP address from `ip a`. The last argument allows one running job at a time.
+
+   ```sh
+   ./worker 192.168.1.10 5000 1
+   ```
+
+3. In a second terminal on machine A, submit a job with a 10-second timeout and priority 3. Replace the example IDs with the IDs printed by your client. Fetch after the job finishes.
+
+   ```sh
+   ./client 127.0.0.1 5000 submit "echo hello" 10 3
+   ./client 127.0.0.1 5000 status T10-1
+   ./client 127.0.0.1 5000 fetch T10-1
+   ./client 127.0.0.1 5000 submit "sleep 30" 60
+   ./client 127.0.0.1 5000 cancel T10-2
+   ```
+
+Restart the server in the same directory to recover jobs from `jobs.log` and results from `out/`. The server requeues jobs that were running at the time of a crash. A command with side effects may therefore run twice.
 
 ## Layout
+
 
 | Path | What it is |
 | --- | --- |
@@ -55,11 +70,11 @@ the directory it was started from. Neither is in the repository.
 | `src/journal.h` | the given header, unchanged |
 | `src/worker.c`, `src/jobs.c`, `src/jobs.h` | the worker: fork, exec, timeout, reaping |
 | `src/protocol.h`, `PROTOCOL.md` | message names and the wire format |
-| `tests/` | self-check, load and hygiene scripts |
+| `tests/` | scheduler test, self-check, load and hygiene scripts |
 
 ## Tests
 
-Run them from the repository root on Ubuntu, after `make`.
+Run them from the repository root on Ubuntu, after `make`. Stop any server on port 5000 before running `make test`.
 
 | Command | What it does |
 | --- | --- |
@@ -68,3 +83,21 @@ Run them from the repository root on Ubuntu, after `make`.
 | `bash tests/hygiene.sh <server pid> <worker pid>` | Counts `/proc/<pid>/fd` of both before and after 100 `echo hi` jobs and checks for zombies. |
 
 Logs of the last run are in `tests/logs/`.
+
+### Check the scheduler
+
+```sh
+gcc -Wall -Wextra -Isrc src/scheduler.c tests/scheduler_test.c -o /tmp/scheduler_test
+/tmp/scheduler_test
+```
+
+The expected order is B, D, A, C. To reproduce the aging trace in [report.pdf](report.pdf), start a fresh server on port 5011 in an empty working directory. Leave the worker disconnected. Run the following from the project root on machine A.
+
+```sh
+./client 127.0.0.1 5011 submit "echo oldest" 10 0
+sleep 11
+./client 127.0.0.1 5011 submit "echo urgent" 10 8
+./client 127.0.0.1 5011 submit "echo newer" 10 2
+```
+
+Immediately start a worker with one slot on port 5011. The server log should show urgent, oldest, then newer. The first job gains two priority points while waiting and wins the tie with the third job.
