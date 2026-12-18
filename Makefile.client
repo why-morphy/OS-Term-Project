@@ -1,8 +1,0 @@
-client: src/client.c src/protocol.h src/client_net.h
-	gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -o client src/client.c
-
-.PHONY: test clean
-test: client
-	python3 tests/test_client.py
-clean:
-	rm -f client
