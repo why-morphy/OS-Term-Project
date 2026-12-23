@@ -10,13 +10,10 @@
  *   4. Save job output under out/T10-<number>.out.
  *
  * IMPORTANT:
- * This file is a module used by server.c. The sockets, the scheduler queue and
- * the worker connections belong to server.c, scheduler.c and worker.c.
- *
- * THE ONE RULE (Details 2, section 2): write first, then change, then answer.
- *   append_line()  puts the line in jobs.log and waits for the disk (fsync)
- *   apply_line()   changes the table, and never writes to the journal
- *   server.c       answers the client last
+ * This file is a module used by server.c. It is not a complete server.
+ * It deliberately does not implement sockets, the scheduler queue, worker
+ * registration, worker assignment, or STOP messages. Comments marked
+ * "TEAM INTEGRATION POINT" explain exactly what another owner must provide.
  *
  * THREADING:
  * This module does not create a mutex. The server must hold its shared
@@ -189,36 +186,18 @@ static void apply_line(DurabilityStore *store, const char *line)
 }
 
 /*
- * Add one line to jobs.log and wait until it is on the disk.
- *
- * If it fails half way (for example the disk is full), the bytes that were
- * written are cut off again. Otherwise the next line would be glued onto the
- * broken one, and after a restart both would be skipped: a lost job.
- * If even the cut fails, the journal is closed, so nothing more is accepted;
- * journal_open() repairs the torn line at the next start.
- */
-static int append_line(DurabilityStore *store, const char *line)
-{
-    off_t end = lseek(store->journal_fd, 0, SEEK_END);
-
-    if (end == (off_t)-1)
-        return -1;
-    if (journal_append(store->journal_fd, line) == 0)
-        return 0;
-    if (ftruncate(store->journal_fd, end) == -1)
-        durability_close(store);
-    return -1;
-}
-
-/*
  * Startup recovery:
  *   1. Start with an empty in-memory table.
- *   2. Read jobs.log from the beginning and apply every line in order.
- *   3. Open the journal for future appends (this cuts off a torn last line).
- *   4. Change leftover RUNNING jobs to QUEUED and journal that change.
+ *   2. Read jobs.log from the beginning.
+ *   3. Apply SUBMIT and STATE lines in order.
+ *   4. Open the journal for future appends.
+ *   5. Change leftover RUNNING jobs to QUEUED and append that change.
  *
- * server.c calls this before listen(). The scheduler picks jobs straight from
- * this table, so every restored QUEUED job is in the queue again by itself.
+ * TEAM INTEGRATION POINT — SCHEDULER OWNER:
+ * After durability_init() returns, server.c must loop over the restored
+ * records. For each record whose state is JOB_QUEUED, it must insert that
+ * job into the scheduler's real queue. This module cannot do that because
+ * the scheduler queue and its enqueue function are owned by another member.
  */
 int durability_init(DurabilityStore *store)
 {
@@ -254,10 +233,16 @@ int durability_init(DurabilityStore *store)
     /* A job left RUNNING means the old server died before recording a result. */
     for (i = 0; i < DURABILITY_MAX_JOBS; i++) {
         JobRecord *job = &store->jobs[i];
-        if (job->used && job->state == JOB_RUNNING &&
-            durability_set_state(store, job->id, "QUEUED") != 0) {
-            durability_close(store);
-            return -1;
+        if (job->used && job->state == JOB_RUNNING) {
+            char state_line[JOURNAL_LINE];
+            int n = snprintf(state_line, sizeof(state_line),
+                             "STATE %s QUEUED", job->id);
+            if (n < 0 || (size_t)n >= sizeof(state_line) ||
+                journal_append(store->journal_fd, state_line) != 0) {
+                durability_close(store);
+                return -1;
+            }
+            job->state = JOB_QUEUED;
         }
     }
 
@@ -282,6 +267,7 @@ int durability_submit(DurabilityStore *store, int timeout, int priority,
 {
     char line[JOURNAL_LINE];
     char id[DURABILITY_ID_SIZE];
+    JobRecord *job;
     int written;
 
     if (store == NULL || command == NULL || id_out == NULL ||
@@ -291,12 +277,8 @@ int durability_submit(DurabilityStore *store, int timeout, int priority,
         strchr(command, '\n') != NULL || strchr(command, '\r') != NULL)
         return -1;
 
-    /* Spaces before the command mean nothing; only spaces is no command. */
-    command += strspn(command, " \t\v\f");
-    if (command[0] == '\0')
-        return -1;
-
-    if (free_record(store) == NULL)      /* the table is full */
+    job = free_record(store);
+    if (job == NULL || store->count >= DURABILITY_MAX_JOBS)
         return -1;
 
     written = snprintf(id, sizeof(id), TEAM_PREFIX "%d", store->next_id);
@@ -310,11 +292,23 @@ int durability_submit(DurabilityStore *store, int timeout, int priority,
     if (written < 0 || (size_t)written >= sizeof(line))
         return -1;
 
-    if (append_line(store, line) != 0)   /* first: the line is on the disk */
+    /* journal_append() calls fsync(): the ID is not returned before durability. */
+    if (journal_append(store->journal_fd, line) != 0)
         return -1;
-    apply_line(store, line);             /* then: the table, and next_id */
 
-    /* last: the id goes back to server.c, which answers the client */
+    memset(job, 0, sizeof(*job));
+    job->used = 1;
+    snprintf(job->id, sizeof(job->id), "%s", id);
+    job->timeout = timeout;
+    job->priority = priority;
+    snprintf(job->command, sizeof(job->command), "%s", command);
+    job->state = JOB_QUEUED;
+
+    store->count++;
+    if (store->next_id == INT_MAX)
+        store->next_id = 0;
+    else
+        store->next_id++;
     snprintf(id_out, id_out_size, "%s", id);
     return 0;
 }
@@ -327,7 +321,7 @@ int durability_set_state(DurabilityStore *store, const char *id,
                          const char *state_text)
 {
     char line[JOURNAL_LINE];
-    JobRecord checked;
+    JobRecord new_value;
     JobRecord *job;
     int written;
 
@@ -339,26 +333,30 @@ int durability_set_state(DurabilityStore *store, const char *id,
     if (job == NULL)
         return -1;
 
-    /* Try the text on a copy: an invalid state must not reach the journal. */
-    checked = *job;
-    if (parse_state(state_text, &checked) != 0)
+    new_value = *job;
+    if (parse_state(state_text, &new_value) != 0)
         return -1;
 
     written = snprintf(line, sizeof(line), "STATE %s %s", id, state_text);
     if (written < 0 || (size_t)written >= sizeof(line))
         return -1;
 
-    if (append_line(store, line) != 0)   /* first: the line is on the disk */
+    if (journal_append(store->journal_fd, line) != 0)
         return -1;
-    apply_line(store, line);             /* then: the table */
+
+    *job = new_value;
     return 0;
 }
 
 /*
- * Cancel a job that is still QUEUED in the table. The scheduler only looks at
- * QUEUED records, so a cancelled job can never be dispatched afterwards.
- * A RUNNING job is cancelled by server.c: it sends STOP to the worker, and the
- * worker's RESULT <id> CANCELLED arrives in durability_set_final_state().
+ * Cancel a job that is still QUEUED in the table.
+ *
+ * TEAM INTEGRATION POINT — SCHEDULER OWNER:
+ * The server must first remove this ID from the scheduler's queue.
+ * That queue-removal function is not written here because its data structure
+ * is not part of this component. If the queue still contains the ID after
+ * this function marks it CANCELLED, the scheduler could dispatch a cancelled
+ * job by mistake.
  */
 int durability_cancel_queued(DurabilityStore *store, const char *id)
 {
@@ -374,9 +372,12 @@ int durability_cancel_queued(DurabilityStore *store, const char *id)
 /*
  * Record a final state only after the output file is safely on disk.
  *
- * If the server dies between the two, the job is still RUNNING in the journal
- * and simply runs again. The other order could leave a DONE job without output.
- * server.c calls durability_output_append() for every CHUNK before this.
+ * SERVER/WORKER INTEGRATION POINT:
+ * The server must receive every CHUNK from the worker, decode its hex data,
+ * append the decoded bytes with durability_output_append(), then call
+ * durability_output_finish(). Only after that should it call this function.
+ * The network receive loop and CHUNK decoder belong to the server/worker
+ * owners, so they are not duplicated in this file.
  */
 int durability_set_final_state(DurabilityStore *store, const char *id,
                                const char *state_text)
@@ -584,3 +585,32 @@ const char *durability_state_name(const JobRecord *job)
     }
     return "UNKNOWN";
 }
+
+/*
+ * TEAM INTEGRATION POINTS NOT IMPLEMENTED IN THIS FILE:
+ *
+ * 1. CANCEL while RUNNING:
+ *    server.c must find which worker owns this job, send STOP <id>, and wait
+ *    for RESULT <id> CANCELLED. I need the worker-assignment structure and
+ *    the server-to-worker send function from the server/worker owners.
+ *
+ * 2. Worker disconnect / goodbye:
+ *    server.c must detect the lost worker and decide which assigned jobs
+ *    need to be changed/requeued. I need the worker registry and assigned
+ *    job list from the server owner. The protocol/worker owner must confirm
+ *    how disconnects are reported.
+ *
+ * 3. FETCH network response:
+ *    server.c must open the path returned by durability_output_path(), send
+ *    "DATA <length>\\n", then send exactly that many bytes. I need the
+ *    server's client socket handler and its send-all helper.
+ *
+ * 4. Scheduler queue restoration:
+ *    after durability_init(), server.c must enqueue every restored QUEUED
+ *    record. I need the scheduler's queue type and enqueue function.
+ *
+ * 5. Thread safety:
+ *    the server owner must provide the shared mutex and use it around table
+ *    operations. This module intentionally does not invent a second mutex,
+ *    because two different locks would not protect the same shared state.
+ */
